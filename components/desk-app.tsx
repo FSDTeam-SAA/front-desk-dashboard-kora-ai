@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { signOut, useSession } from "next-auth/react";
+import { signIn, signOut, useSession } from "next-auth/react";
 import {
   LayoutGrid,
   Workflow,
@@ -33,7 +33,7 @@ import {
   Clock,
   Mail,
 } from "lucide-react";
-import api from "@/lib/axios";
+import api, { isFreshAuthError } from "@/lib/axios";
 import {
   deskGet,
   deskWrite,
@@ -259,6 +259,13 @@ export function DeskApp({ path }: { path: string[] }) {
   const [locked, setLocked] = useState(false),
     [stationId, setStationId] = useState("");
   const [operationId, setOperationId] = useState("");
+  // A sensitive action answered "sign in again" keeps the page and retries after the password is confirmed.
+  const [reauth, setReauth] = useState<{
+    run: () => Promise<unknown>;
+    success: string;
+  } | null>(null);
+  const [reauthError, setReauthError] = useState("");
+  const [threadForm, setThreadForm] = useState(false);
   const allowed = useCallback(
     (p: string) =>
       !!ctx &&
@@ -505,10 +512,33 @@ export function DeskApp({ path }: { path: string[] }) {
       setPending(null);
       await reload();
     } catch (e) {
-      setError(errorMessage(e));
+      if (isFreshAuthError(e)) {
+        setReauthError("");
+        setReauth({ run, success });
+      } else setError(errorMessage(e));
     } finally {
       setSaving(false);
     }
+  }
+  async function confirmIdentity(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const password = String(new FormData(e.currentTarget).get("password"));
+    const email = ctx?.operator.email || session?.user.email || "";
+    setSaving(true);
+    setReauthError("");
+    const result = await signIn("credentials", {
+      email,
+      password,
+      redirect: false,
+    }).catch(() => null);
+    setSaving(false);
+    if (!result || result.error) {
+      setReauthError("The password was not accepted. Try again.");
+      return;
+    }
+    const retry = reauth;
+    setReauth(null);
+    if (retry) await mutate(retry.run, retry.success);
   }
   function confirm(
     title: string,
@@ -592,6 +622,15 @@ export function DeskApp({ path }: { path: string[] }) {
           : "/appointments";
         payload = {
           ...b,
+          // A reschedule keeps the booked customer, service, employee and location.
+          ...(editing && row
+            ? {
+                customer_id: (row.customer as Row)?._id ?? str(row.customer),
+                service_id: str(row.service_id),
+                employee: (row.employee as Row)?._id ?? str(row.employee),
+                location: str(row.location),
+              }
+            : {}),
           startsAt: new Date(b.startsAt as string).toISOString(),
           confirm: true,
           revision,
@@ -689,7 +728,12 @@ export function DeskApp({ path }: { path: string[] }) {
       email: "email",
     };
     return (
-      <form onSubmit={submitForm}>
+      <form
+        onSubmit={submitForm}
+        key={
+          row ? `${row._id}:${str(row.startsAt)}:${str(row.updatedAt)}` : "new"
+        }
+      >
         <div className="page-heading">
           <div>
             <h1>
@@ -788,14 +832,79 @@ export function DeskApp({ path }: { path: string[] }) {
             </Panel>
           </>
         )}
-        {section === "calendar" && (
+        {section === "calendar" && editing && (
+          <>
+            <Panel title="Booked customer & service">
+              <dl>
+                {[
+                  ["Customer", nameOf(item.customer)],
+                  ["Service", str(item.service)],
+                  ["Employee", nameOf(item.employee)],
+                  [
+                    "Current time",
+                    `${formatDate(item.startsAt)} ${time(item.startsAt)}–${time(item.endsAt)}`,
+                  ],
+                ].map(([k, v]) => (
+                  <div key={k}>
+                    <dt>{k}</dt>
+                    <dd>{v || "—"}</dd>
+                  </div>
+                ))}
+              </dl>
+              <small>
+                Rescheduling keeps the customer, service, employee and
+                location. To change them, cancel and book again.
+              </small>
+            </Panel>
+            <Panel title="New time">
+              <div className="form-grid">
+                <Field
+                  label="Date & time (your local timezone)"
+                  name="startsAt"
+                  type="datetime-local"
+                  value={
+                    item.startsAt
+                      ? new Date(
+                          +new Date(str(item.startsAt)) -
+                            new Date().getTimezoneOffset() * 60000,
+                        )
+                          .toISOString()
+                          .slice(0, 16)
+                      : undefined
+                  }
+                  required
+                />
+              </div>
+              <p className="muted">
+                The employee&apos;s schedule and other bookings are checked
+                again when you confirm.
+              </p>
+            </Panel>
+            <Panel title="Details & notification">
+              <Field
+                label="Booking notes"
+                name="bookingNotes"
+                type="textarea"
+                value={item.bookingNotes}
+              />
+            </Panel>
+          </>
+        )}
+        {section === "calendar" && !editing && (
           <>
             <Panel title="Customer & service">
               <div className="form-grid">
                 <Field
                   label="Customer"
                   name="customer_id"
-                  value={(item.customer as Row)?._id}
+                  value={
+                    (item.customer as Row)?._id ||
+                    (typeof window !== "undefined"
+                      ? new URLSearchParams(window.location.search).get(
+                          "customer",
+                        )
+                      : undefined)
+                  }
                   options={options(customers)}
                   required
                 />
@@ -1023,7 +1132,7 @@ export function DeskApp({ path }: { path: string[] }) {
             </Panel>
             <Panel title="Notes & review">
               <label>
-                Receipt (PDF, PNG or JPEG � max 5 MB)
+                Receipt (PDF, PNG or JPEG · max 5 MB)
                 <input
                   type="file"
                   name="receipt"
@@ -1198,7 +1307,7 @@ export function DeskApp({ path }: { path: string[] }) {
         {ctx?.incomingHandover && (
           <Panel title="Incoming shift handover">
             <p>
-              {nameOf(ctx.incomingHandover.operator_id)} �{" "}
+              {nameOf(ctx.incomingHandover.operator_id)} ·{" "}
               {formatDate(ctx.incomingHandover.endedAt)}
             </p>
             <p className="preserve">
@@ -1392,7 +1501,11 @@ export function DeskApp({ path }: { path: string[] }) {
           </div>
           <button
             onClick={() =>
-              setCalendarDate(new Date().toISOString().slice(0, 10))
+              setCalendarDate(
+                new Date(Date.now() - new Date().getTimezoneOffset() * 60000)
+                  .toISOString()
+                  .slice(0, 10),
+              )
             }
           >
             Today
@@ -1662,9 +1775,12 @@ export function DeskApp({ path }: { path: string[] }) {
           </div>
           <div className="actions">
             <Badge value={row.status} />
-            {["customers", "calendar", "documents"].includes(section) && (
+            {(["customers", "documents"].includes(section) ||
+              (appointment &&
+                allowed("calendar.write") &&
+                ["upcoming", "rescheduled"].includes(str(row.status)))) && (
               <Link className="button" href={`/${section}/${row._id}/edit`}>
-                Edit {section.replace(/s$/, "")}
+                {appointment ? "Reschedule" : `Edit ${section.replace(/s$/, "")}`}
               </Link>
             )}
             {document && (
@@ -1963,7 +2079,10 @@ export function DeskApp({ path }: { path: string[] }) {
                 </>
               )}
               {section === "customers" && (
-                <Link href="/calendar/new" className="button">
+                <Link
+                  href={"/calendar/new?customer=" + row._id}
+                  className="button"
+                >
                   New appointment
                 </Link>
               )}
@@ -2118,6 +2237,16 @@ export function DeskApp({ path }: { path: string[] }) {
             <Link className="button" href="/email/new">
               New email
             </Link>
+          )}
+          {!email && allowed("inbox.write") && (
+            <button
+              onClick={() => {
+                setError("");
+                setThreadForm(true);
+              }}
+            >
+              New conversation
+            </button>
           )}
         </div>
         <div className="inbox-grid">
@@ -2328,7 +2457,11 @@ export function DeskApp({ path }: { path: string[] }) {
             required
             maxLength={2000}
           />
-          <button className="primary" disabled={saving} aria-label="Ask Kora">
+          <button
+            className="primary"
+            disabled={saving || !org || !ctx}
+            aria-label="Ask Kora"
+          >
             <Send size={16} />
           </button>
         </form>
@@ -2614,7 +2747,7 @@ export function DeskApp({ path }: { path: string[] }) {
             ))}
           </select>
           <span className="context-state">
-            {ctx?.shift ? (
+            {!ctx ? null : ctx.shift ? (
               <>
                 <Clock size={12} /> Shift {str(ctx.shift.status)}
               </>
@@ -3231,6 +3364,107 @@ export function DeskApp({ path }: { path: string[] }) {
               Sign in again
             </button>
           </div>
+        </div>
+      )}
+      {threadForm && (
+        <div className="modal-backdrop">
+          <form
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="thread-title"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const data = new FormData(e.currentTarget);
+              const participantIds = data.getAll("participant").map(String);
+              void mutate(async () => {
+                const created = await deskWrite(
+                  "/threads",
+                  { name: data.get("name"), participantIds },
+                  org,
+                );
+                setThreadForm(false);
+                setThread(created);
+                setMessages([]);
+              }, "Shared conversation started");
+            }}
+          >
+            <h2 id="thread-title">New shared conversation</h2>
+            {error && (
+              <p className="error" role="alert">
+                {error}
+              </p>
+            )}
+            <p className="muted">
+              A shared reception thread stays available to every Front Desk
+              operator across shifts. Chosen colleagues see it in their own
+              chat.
+            </p>
+            <Field label="Conversation name" name="name" required />
+            <div className="permission-list">
+              {(ctx?.staff || [])
+                .filter((s) => s._id !== ctx?.operator._id)
+                .map((s) => (
+                  <label className="checkbox" key={s._id}>
+                    <input type="checkbox" name="participant" value={s._id} />
+                    {s.name}
+                  </label>
+                ))}
+            </div>
+            <div className="actions">
+              <button
+                type="button"
+                onClick={() => setThreadForm(false)}
+                disabled={saving}
+              >
+                Cancel
+              </button>
+              <button className="primary" disabled={saving}>
+                Start conversation
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {reauth && (
+        <div className="modal-backdrop" style={{ zIndex: 130 }}>
+          <form
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="reauth-title"
+            onSubmit={(e) => void confirmIdentity(e)}
+          >
+            <h2 id="reauth-title">Confirm it&apos;s you</h2>
+            <p>
+              This action needs a sign-in from the last 10 minutes. Enter the
+              password for {ctx?.operator.email || session?.user.email}. Your
+              page and inputs stay as they are.
+            </p>
+            {reauthError && (
+              <p className="error" role="alert">
+                {reauthError}
+              </p>
+            )}
+            <Field
+              label="Password"
+              name="password"
+              type="password"
+              required
+            />
+            <div className="actions">
+              <button
+                type="button"
+                onClick={() => setReauth(null)}
+                disabled={saving}
+              >
+                Cancel
+              </button>
+              <button className="primary" disabled={saving}>
+                {saving ? "Checking…" : "Confirm and continue"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>

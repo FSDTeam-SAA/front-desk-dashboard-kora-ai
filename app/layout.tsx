@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 import "./globals.css";
 export const metadata: Metadata = {
-  title: "NOVYA � Front Desk",
+  title: "NOVYA · Front Desk",
   description:
     "Your reception workspace: appointments, customers and shared shift work.",
 };

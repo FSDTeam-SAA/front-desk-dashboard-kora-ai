@@ -15,6 +15,18 @@ const publicApiPaths = [
 
 const sessionRetryDelays = [0, 100, 250, 500, 1000];
 
+export const isFreshAuthError = (error: unknown) => {
+  const e = error as {
+    response?: { status?: number; data?: { message?: string } };
+  };
+  return (
+    e?.response?.status === 401 &&
+    String(e.response?.data?.message || "").startsWith(
+      "Fresh authentication required",
+    )
+  );
+};
+
 let signOutRequest: Promise<void> | null = null;
 
 const signOutOnce = (error = "session_expired") => {
@@ -99,8 +111,12 @@ api.interceptors.request.use(async (config) => {
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
+    // Sensitive desk actions need a sign-in from the last 10 minutes. That 401 is answered by an
+    // in-place "confirm it's you" prompt (see DeskApp), not by ending the whole session.
     const shouldSignOut =
-      error.response?.status === 401 && !isPublicApiRequest(error.config?.url);
+      error.response?.status === 401 &&
+      !isPublicApiRequest(error.config?.url) &&
+      !isFreshAuthError(error);
 
     if (shouldSignOut) {
       await signOutOnce();

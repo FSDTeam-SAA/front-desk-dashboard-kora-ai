@@ -42,9 +42,11 @@ export const money = (v: unknown) =>
   );
 export function errorMessage(err: unknown) {
   const e = err as {
-    response?: { data?: { message?: string } };
+    response?: { status?: number; data?: { message?: string } };
     message?: string;
   };
+  if (e.response?.status === 402)
+    return "This feature is not included in the business's current plan. Ask the business owner to upgrade the subscription.";
   return (
     e.response?.data?.message ||
     e.message ||
