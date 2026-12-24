@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { signIn } from "next-auth/react";
@@ -11,6 +11,7 @@ import {
   LoaderCircle,
 } from "lucide-react";
 import api from "@/lib/axios";
+import { clearDeskCache } from "@/lib/desk";
 
 export function AuthFlow({ mode }: { mode: string }) {
   const router = useRouter();
@@ -23,6 +24,8 @@ export function AuthFlow({ mode }: { mode: string }) {
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [notice, setNotice] = useState("");
+  // The sign-in screens drop the previous account's cached answers.
+  useEffect(() => clearDeskCache(), []);
   const login = mode === "login",
     forgot = mode === "forgot-password",
     verify = mode === "verify-otp";

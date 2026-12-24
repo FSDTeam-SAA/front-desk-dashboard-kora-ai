@@ -18,7 +18,6 @@ import {
   Plus,
   ChevronDown,
   ChevronRight,
-  ArrowLeft,
   X,
   MoreHorizontal,
   LockKeyhole,
@@ -35,7 +34,14 @@ import {
 } from "lucide-react";
 import api, { isFreshAuthError } from "@/lib/axios";
 import {
+  FitList,
+  FitTable,
+  PageHeading,
+  TopbarActions,
+} from "@/components/fit";
+import {
   deskGet,
+  deskPeek,
   deskWrite,
   Context,
   Row,
@@ -231,7 +237,6 @@ export function DeskApp({ path }: { path: string[] }) {
     [notice, setNotice] = useState(""),
     [query, setQuery] = useState(""),
     [status, setStatus] = useState(""),
-    [page, setPage] = useState(1),
     [sort, setSort] = useState("updated");
   const [plus, setPlus] = useState(false),
     [notifications, setNotifications] = useState(false),
@@ -276,11 +281,22 @@ export function DeskApp({ path }: { path: string[] }) {
   );
   useEffect(() => {
     let active = true;
+    const applyOrgs = (rows: (Location & { locations: Location[] })[]) => {
+      setOrgs(rows);
+      setOrg((current) =>
+        rows.some((r) => r._id === current) ? current : rows[0]?._id || "",
+      );
+    };
+    // The organization is needed before anything else loads: take the last answer at once.
+    const cached = deskPeek<(Location & { locations: Location[] })[]>(
+      "/memberships",
+      "",
+    );
+    if (cached?.length) queueMicrotask(() => active && applyOrgs(cached));
     deskGet<(Location & { locations: Location[] })[]>("/memberships", "")
       .then((rows) => {
         if (!active) return;
-        setOrgs(rows);
-        setOrg(rows[0]?._id || "");
+        applyOrgs(rows);
         if (!rows.length)
           setError(
             "No active Front Desk membership. Contact your business owner.",
@@ -302,10 +318,42 @@ export function DeskApp({ path }: { path: string[] }) {
       setBusy(false);
       return;
     }
-    setBusy(true);
     setError("");
-    try {
-      const context = await deskGet<Context>("/context", org);
+    const resource = ["overview", "calendar"].includes(section)
+      ? "appointments"
+      : section === "inbox"
+        ? "threads"
+        : section === "office"
+          ? "documents"
+          : section;
+    const anchor = new Date(calendarDate + "T00:00:00");
+    const range =
+      resource === "appointments" && section === "calendar"
+        ? "?from=" +
+          encodeURIComponent(new Date(+anchor - 7 * 86400000).toISOString()) +
+          "&to=" +
+          encodeURIComponent(new Date(+anchor + 35 * 86400000).toISOString())
+        : "";
+    const listPath =
+      section === "settings" || section === "kora"
+        ? null
+        : "/" + resource + (resource === "workflows" ? "" : range);
+    const detailPath =
+      detailId &&
+      [
+        "calendar",
+        "customers",
+        "tasks",
+        "workflows",
+        "documents",
+        "invoices",
+        "expenses",
+      ].includes(section)
+        ? "/records/" + section + "/" + detailId
+        : null;
+    const taskDetailPath =
+      section === "tasks" && detailId ? "/tasks/" + detailId + "/detail" : null;
+    const applyContext = (context: Context) => {
       setCtx(context);
       setLocation(
         (current) =>
@@ -315,65 +363,85 @@ export function DeskApp({ path }: { path: string[] }) {
             : context.locations[0]?._id || ""),
       );
       setLocked(!!context.shift?.lockedAt);
-      const resource = ["overview", "calendar"].includes(section)
-        ? "appointments"
-        : section === "inbox"
-          ? "threads"
-          : section === "office"
-            ? "documents"
-            : section;
-      if (section === "settings" || section === "kora") setRecords([]);
-      else if (resource === "workflows") {
-        const result = await deskGet<{ templates: string[]; runs: Row[] }>(
-          "/workflows",
-          org,
-        );
+    };
+    const applyList = (list: unknown, selected?: Row | null) => {
+      if (!listPath) {
+        setRecords([]);
+        return;
+      }
+      let rows: Row[];
+      if (resource === "workflows") {
+        const result = list as { templates: string[]; runs: Row[] };
         setTemplates(result.templates);
-        setRecords(result.runs);
+        rows = result.runs;
       } else {
-        const anchor = new Date(calendarDate + "T00:00:00");
-        const range =
-          resource === "appointments" && section === "calendar"
-            ? "?from=" +
-              encodeURIComponent(
-                new Date(+anchor - 7 * 86400000).toISOString(),
-              ) +
-              "&to=" +
-              encodeURIComponent(
-                new Date(+anchor + 35 * 86400000).toISOString(),
-              )
-            : "";
-        const rows = await deskGet<Row[]>("/" + resource + range, org);
-        setRecords(rows);
+        rows = list as Row[];
         if (resource === "appointments") setAppointments(rows);
         if (resource === "tasks") setTasks(rows);
         if (resource === "customers") setCustomers(rows);
       }
-      if (
-        detailId &&
+      setRecords(
+        selected
+          ? [...rows.filter((r) => r._id !== selected._id), selected]
+          : rows,
+      );
+    };
+    const applyOverview = (tasks: Row[], runs: Row[]) => {
+      setTasks(tasks);
+      setProcesses(runs);
+    };
+
+    // Show the last answer at once; the requests below replace it when they return.
+    const cachedContext = deskPeek<Context>("/context", org);
+    const cachedList = listPath ? deskPeek<unknown>(listPath, org) : null;
+    const cachedDetail = detailPath ? deskPeek<Row>(detailPath, org) : null;
+    const cachedTaskDetail = taskDetailPath
+      ? deskPeek<Row | null>(taskDetailPath, org)
+      : null;
+    const cachedOverview =
+      section === "overview"
+        ? {
+            tasks: deskPeek<Row[]>("/tasks", org),
+            runs: deskPeek<{ runs: Row[] }>("/workflows", org)?.runs,
+          }
+        : null;
+    const warm =
+      !!cachedContext &&
+      (!listPath || cachedList !== undefined) &&
+      (!detailPath || !!cachedDetail) &&
+      (!taskDetailPath || cachedTaskDetail !== undefined) &&
+      (!cachedOverview || (!!cachedOverview.tasks && !!cachedOverview.runs));
+    if (warm) {
+      applyContext(cachedContext!);
+      applyList(cachedList, cachedDetail);
+      if (taskDetailPath) setTaskDetail(cachedTaskDetail ?? null);
+      if (cachedOverview)
+        applyOverview(cachedOverview.tasks!, cachedOverview.runs!);
+      setBusy(false);
+    } else setBusy(true);
+
+    try {
+      // Independent requests go out together instead of one after another.
+      const [context, list, selected, taskDetail, overview] = await Promise.all(
         [
-          "calendar",
-          "customers",
-          "tasks",
-          "workflows",
-          "documents",
-          "invoices",
-          "expenses",
-        ].includes(section)
-      ) {
-        const selected = await deskGet<Row>(
-          "/records/" + section + "/" + detailId,
-          org,
-        );
-        setRecords((rows) => [
-          ...rows.filter((r) => r._id !== selected._id),
-          selected,
-        ]);
-      }
-      if (section === "tasks" && detailId)
-        setTaskDetail(
-          await deskGet<Row | null>("/tasks/" + detailId + "/detail", org),
-        );
+          deskGet<Context>("/context", org),
+          listPath ? deskGet<unknown>(listPath, org) : Promise.resolve(null),
+          detailPath ? deskGet<Row>(detailPath, org) : Promise.resolve(null),
+          taskDetailPath
+            ? deskGet<Row | null>(taskDetailPath, org)
+            : Promise.resolve(null),
+          section === "overview"
+            ? Promise.all([
+                deskGet<Row[]>("/tasks", org),
+                deskGet<{ runs: Row[] }>("/workflows", org),
+              ])
+            : Promise.resolve(null),
+        ] as const,
+      );
+      applyContext(context);
+      applyList(list, selected);
+      if (taskDetailPath) setTaskDetail(taskDetail);
+      if (overview) applyOverview(overview[0], overview[1].runs);
       if (
         section === "customers" &&
         detailId &&
@@ -384,14 +452,6 @@ export function DeskApp({ path }: { path: string[] }) {
         setAppointments(
           await deskGet<Row[]>("/customers/" + detailId + "/appointments", org),
         );
-      if (section === "overview") {
-        const [sharedTasks, workflows] = await Promise.all([
-          deskGet<Row[]>("/tasks", org),
-          deskGet<{ runs: Row[] }>("/workflows", org),
-        ]);
-        setTasks(sharedTasks);
-        setProcesses(workflows.runs);
-      }
       if ((isNew || editing) && ["calendar", "invoices"].includes(section))
         setCustomers(await deskGet<Row[]>("/customers", org));
     } catch (e) {
@@ -406,7 +466,6 @@ export function DeskApp({ path }: { path: string[] }) {
   useEffect(() => {
     queueMicrotask(() => {
       setQuery("");
-      setPage(1);
       setStatus("");
       setThread(null);
       setMessages([]);
@@ -576,13 +635,19 @@ export function DeskApp({ path }: { path: string[] }) {
         ? nameOf(a.name || a.title).localeCompare(nameOf(b.name || b.title))
         : str(b.updatedAt).localeCompare(str(a.updatedAt)),
     );
-  const list = filtered.slice((page - 1) * 8, page * 8),
-    title =
-      section === "overview"
-        ? "Front Desk overview"
-        : section === "tasks"
-          ? "Front Desk Tasks"
-          : section[0].toUpperCase() + section.slice(1);
+  const title =
+    section === "overview"
+      ? "Front Desk overview"
+      : section === "tasks"
+        ? "Front Desk Tasks"
+        : section[0].toUpperCase() + section.slice(1);
+  const headerTitle =
+    nav.find(
+      ([, href]) => href === (section === "overview" ? "" : section),
+    )?.[0] ||
+    (["documents", "invoices", "expenses"].includes(section)
+      ? "Office"
+      : title);
   function exportDocument(doc: Row) {
     const content = doc.content as { text?: string };
     const blob = new Blob(
@@ -729,43 +794,47 @@ export function DeskApp({ path }: { path: string[] }) {
     };
     return (
       <form
+        id="desk-form"
         onSubmit={submitForm}
         key={
           row ? `${row._id}:${str(row.startsAt)}:${str(row.updatedAt)}` : "new"
         }
       >
-        <div className="page-heading">
-          <div>
-            <h1>
-              {editing
-                ? "Edit"
-                : section === "workflows"
-                  ? "Start"
-                  : section === "expenses"
-                    ? "Capture"
-                    : "New"}{" "}
-              {headings[section]}
-            </h1>
-            <p>Review the details before confirming your changes.</p>
-          </div>
-          <div className="actions">
-            <Link className="button" href={"/" + section}>
-              Cancel
-            </Link>
-            <button className="primary" disabled={saving}>
-              {editing
-                ? "Review changes"
-                : section === "workflows"
-                  ? "Start process"
-                  : section === "email"
-                    ? "Preview email"
-                    : "Review & create"}
-            </button>
-          </div>
-        </div>
-        <Link className="breadcrumb" href={"/" + section}>
-          <ArrowLeft size={12} /> {title}
-        </Link>
+        <PageHeading
+          header={headerTitle}
+          title={`${
+            editing
+              ? "Edit"
+              : section === "workflows"
+                ? "Start"
+                : section === "expenses"
+                  ? "Capture"
+                  : "New"
+          } ${headings[section]}`}
+          description="Review the details before confirming your changes."
+          back={{ href: "/" + section, label: title }}
+          actions={
+            <>
+              <Link className="button" href={"/" + section}>
+                Cancel
+              </Link>
+              <button
+                className="primary"
+                type="submit"
+                form="desk-form"
+                disabled={saving}
+              >
+                {editing
+                  ? "Review changes"
+                  : section === "workflows"
+                    ? "Start process"
+                    : section === "email"
+                      ? "Preview email"
+                      : "Review & create"}
+              </button>
+            </>
+          }
+        />
         {section === "customers" && (
           <>
             <Panel title="Personal information">
@@ -852,8 +921,8 @@ export function DeskApp({ path }: { path: string[] }) {
                 ))}
               </dl>
               <small>
-                Rescheduling keeps the customer, service, employee and
-                location. To change them, cancel and book again.
+                Rescheduling keeps the customer, service, employee and location.
+                To change them, cancel and book again.
               </small>
             </Panel>
             <Panel title="New time">
@@ -1168,7 +1237,7 @@ export function DeskApp({ path }: { path: string[] }) {
       </form>
     );
   }
-  function Table({ rows = list }: { rows?: Row[] }) {
+  function Table({ rows = filtered }: { rows?: Row[] }) {
     const columns =
       section === "customers"
         ? ["Customer", "Status", "Contact", "Location", "Updated"]
@@ -1180,115 +1249,95 @@ export function DeskApp({ path }: { path: string[] }) {
               ? ["Process", "Status", "Subject", "Owner", "Updated"]
               : ["Document", "Status", "Type", "Updated", "Owner"];
     return (
-      <Panel className="table-panel">
+      <Panel className="table-panel fit-grow">
         <div className="panel-heading">
           <h3>All {section === "office" ? "documents" : section}</h3>
           <small>{filtered.length} records</small>
         </div>
-        <div className="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                {columns.map((c) => (
-                  <th key={c}>{c}</th>
-                ))}
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r, i) => (
-                <tr key={r._id}>
-                  <td>
-                    <div className="record-name">
-                      <span className={`record-avatar avatar-${i % 5}`}>
-                        {section === "customers" ? (
-                          str(r.name)
-                            .split(" ")
-                            .map((v) => v[0])
-                            .slice(0, 2)
-                            .join("")
-                        ) : (
-                          <FileText size={14} />
-                        )}
-                      </span>
-                      <div>
-                        <Link
-                          href={`/${section === "office" ? "documents" : section}/${r._id}`}
-                        >
-                          {str(r.name || r.title || r.invoiceNo || r.vendor)}
-                        </Link>
-                        <small>
-                          {section === "customers"
-                            ? str(r.email)
-                            : str(r.run_code || r.expense_code || r._id).slice(
-                                -18,
-                              )}
-                        </small>
-                      </div>
-                    </div>
-                  </td>
-                  <td>
-                    <Badge value={r.status} />
-                  </td>
-                  <td>
-                    {section === "customers"
-                      ? str(r.phone) || "—"
-                      : section === "invoices"
-                        ? formatDate(r.issuedAt)
-                        : section === "expenses"
-                          ? str(r.category)
-                          : section === "workflows"
-                            ? str((r.input as Record<string, unknown>)?.subject)
-                            : str(r.kind)}
-                  </td>
-                  <td>
-                    {section === "customers"
-                      ? ctx?.locations.find((l) => l._id === r.location)
-                          ?.name || "—"
-                      : section === "invoices"
-                        ? formatDate(r.dueAt)
-                        : formatDate(r.updatedAt || r.date)}
-                  </td>
-                  <td>
-                    {["invoices", "expenses"].includes(section)
-                      ? money(r.total || r.amount)
-                      : section === "customers" || section === "workflows"
-                        ? formatDate(r.updatedAt)
-                        : "Front Desk"}
-                  </td>
-                  <td>
+        <FitTable
+          key={section + query + status + sort}
+          cacheKey={"desk-" + section}
+          noun="records"
+          empty={<Empty />}
+          head={
+            <tr>
+              {columns.map((c) => (
+                <th key={c}>{c}</th>
+              ))}
+              <th>Actions</th>
+            </tr>
+          }
+        >
+          {rows.map((r, i) => (
+            <tr key={r._id}>
+              <td>
+                <div className="record-name">
+                  <span className={`record-avatar avatar-${i % 5}`}>
+                    {section === "customers" ? (
+                      str(r.name)
+                        .split(" ")
+                        .map((v) => v[0])
+                        .slice(0, 2)
+                        .join("")
+                    ) : (
+                      <FileText size={14} />
+                    )}
+                  </span>
+                  <div>
                     <Link
-                      className="icon-button"
-                      aria-label={`Open ${str(r.name || r.title || r.invoiceNo || r.vendor)}`}
                       href={`/${section === "office" ? "documents" : section}/${r._id}`}
                     >
-                      <MoreHorizontal size={17} />
+                      {str(r.name || r.title || r.invoiceNo || r.vendor)}
                     </Link>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {!rows.length && <Empty />}
-        <div className="pagination">
-          <small>
-            {filtered.length ? (page - 1) * 8 + 1 : 0}–
-            {Math.min(page * 8, filtered.length)} of {filtered.length}
-          </small>
-          <div>
-            <button disabled={page === 1} onClick={() => setPage(page - 1)}>
-              ←
-            </button>
-            <span>{page}</span>
-            <button
-              disabled={page * 8 >= filtered.length}
-              onClick={() => setPage(page + 1)}
-            >
-              →
-            </button>
-          </div>
-        </div>
+                    <small>
+                      {section === "customers"
+                        ? str(r.email)
+                        : str(r.run_code || r.expense_code || r._id).slice(-18)}
+                    </small>
+                  </div>
+                </div>
+              </td>
+              <td>
+                <Badge value={r.status} />
+              </td>
+              <td>
+                {section === "customers"
+                  ? str(r.phone) || "—"
+                  : section === "invoices"
+                    ? formatDate(r.issuedAt)
+                    : section === "expenses"
+                      ? str(r.category)
+                      : section === "workflows"
+                        ? str((r.input as Record<string, unknown>)?.subject)
+                        : str(r.kind)}
+              </td>
+              <td>
+                {section === "customers"
+                  ? ctx?.locations.find((l) => l._id === r.location)?.name ||
+                    "—"
+                  : section === "invoices"
+                    ? formatDate(r.dueAt)
+                    : formatDate(r.updatedAt || r.date)}
+              </td>
+              <td>
+                {["invoices", "expenses"].includes(section)
+                  ? money(r.total || r.amount)
+                  : section === "customers" || section === "workflows"
+                    ? formatDate(r.updatedAt)
+                    : "Front Desk"}
+              </td>
+              <td>
+                <Link
+                  className="icon-button"
+                  aria-label={`Open ${str(r.name || r.title || r.invoiceNo || r.vendor)}`}
+                  href={`/${section === "office" ? "documents" : section}/${r._id}`}
+                >
+                  <MoreHorizontal size={17} />
+                </Link>
+              </td>
+            </tr>
+          ))}
+        </FitTable>
       </Panel>
     );
   }
@@ -1356,7 +1405,7 @@ export function DeskApp({ path }: { path: string[] }) {
             ],
           ]}
         />
-        <div className="overview-grid">
+        <div className="overview-grid fit-grow">
           <Panel
             title="Today's & upcoming schedule"
             action={<Link href="/calendar">View all →</Link>}
@@ -1386,22 +1435,29 @@ export function DeskApp({ path }: { path: string[] }) {
                 </button>
               ))}
             </div>
-            {appointments.slice(0, 5).map((a) => (
-              <Link
-                className="schedule-row"
-                href={`/calendar/${a._id}`}
-                key={a._id}
-              >
-                <span className="muted">{time(a.startsAt)}</span>
-                <div>
-                  <strong>{nameOf(a.customer) || str(a.title)}</strong>
-                  <small>
-                    {str(a.service)} · {nameOf(a.employee)}
-                  </small>
-                </div>
-                <Badge value={a.status} />
-              </Link>
-            ))}
+            <FitList
+              className="fd-rows"
+              noun="appointments"
+              fallback={5}
+              cacheKey="overview-schedule"
+            >
+              {appointments.map((a) => (
+                <Link
+                  className="schedule-row"
+                  href={`/calendar/${a._id}`}
+                  key={a._id}
+                >
+                  <span className="muted">{time(a.startsAt)}</span>
+                  <div>
+                    <strong>{nameOf(a.customer) || str(a.title)}</strong>
+                    <small>
+                      {str(a.service)} · {nameOf(a.employee)}
+                    </small>
+                  </div>
+                  <Badge value={a.status} />
+                </Link>
+              ))}
+            </FitList>
             {!appointments.length && (
               <Empty
                 text="Your schedule is clear"
@@ -1413,24 +1469,31 @@ export function DeskApp({ path }: { path: string[] }) {
             title="Front Desk activity"
             action={<Link href="/tasks">View all →</Link>}
           >
-            {tasks.slice(0, 5).map((t) => (
-              <Link
-                className="activity-row"
-                href={`/tasks/${t._id}`}
-                key={t._id}
-              >
-                <span className="activity-icon">
-                  <ListTodo size={15} />
-                </span>
-                <div>
-                  <strong>{str(t.title)}</strong>
-                  <small>
-                    {str(t.status)} · {formatDate(t.updatedAt)}
-                  </small>
-                </div>
-                <ChevronRight size={13} />
-              </Link>
-            ))}
+            <FitList
+              className="fd-rows"
+              noun="tasks"
+              fallback={5}
+              cacheKey="overview-activity"
+            >
+              {tasks.map((t) => (
+                <Link
+                  className="activity-row"
+                  href={`/tasks/${t._id}`}
+                  key={t._id}
+                >
+                  <span className="activity-icon">
+                    <ListTodo size={15} />
+                  </span>
+                  <div>
+                    <strong>{str(t.title)}</strong>
+                    <small>
+                      {str(t.status)} · {formatDate(t.updatedAt)}
+                    </small>
+                  </div>
+                  <ChevronRight size={13} />
+                </Link>
+              ))}
+            </FitList>
             {!tasks.length && <Empty text="No shared activity yet" />}
           </Panel>
         </div>
@@ -1438,7 +1501,7 @@ export function DeskApp({ path }: { path: string[] }) {
         <p className="muted section-description">
           Exceptions that need review or a clear next step.
         </p>
-        <div className="three-grid">
+        <div className="three-grid fd-attention">
           {[
             [
               "Open shared work",
@@ -1487,7 +1550,7 @@ export function DeskApp({ path }: { path: string[] }) {
     );
     return (
       <>
-        <div className="toolbar">
+        <TopbarActions>
           <div className="segmented">
             {["day", "week", "list"].map((v) => (
               <button
@@ -1522,32 +1585,38 @@ export function DeskApp({ path }: { path: string[] }) {
           <Link className="button" href="/calendar/new">
             + New appointment
           </Link>
-        </div>
+        </TopbarActions>
         {calendarView === "list" ? (
-          <Panel title="Upcoming appointments">
-            {appointments.map((a) => (
-              <Link
-                key={a._id}
-                href={`/calendar/${a._id}`}
-                className="schedule-row"
-              >
-                <span>
-                  {formatDate(a.startsAt)}
-                  <small>{time(a.startsAt)}</small>
-                </span>
-                <div>
-                  <strong>{nameOf(a.customer)}</strong>
-                  <small>
-                    {str(a.service)} · {nameOf(a.employee)}
-                  </small>
-                </div>
-                <Badge value={a.status} />
-              </Link>
-            ))}
+          <Panel title="Upcoming appointments" className="fit-grow">
+            <FitList
+              className="fd-rows"
+              noun="appointments"
+              cacheKey="calendar-list"
+            >
+              {appointments.map((a) => (
+                <Link
+                  key={a._id}
+                  href={`/calendar/${a._id}`}
+                  className="schedule-row"
+                >
+                  <span>
+                    {formatDate(a.startsAt)}
+                    <small>{time(a.startsAt)}</small>
+                  </span>
+                  <div>
+                    <strong>{nameOf(a.customer)}</strong>
+                    <small>
+                      {str(a.service)} · {nameOf(a.employee)}
+                    </small>
+                  </div>
+                  <Badge value={a.status} />
+                </Link>
+              ))}
+            </FitList>
             {!appointments.length && <Empty />}
           </Panel>
         ) : (
-          <div className="calendar-grid">
+          <div className="calendar-grid fit-grow">
             <div className="calendar-hours">
               <div />
               {Array.from({ length: 11 }, (_, i) => (
@@ -1637,22 +1706,24 @@ export function DeskApp({ path }: { path: string[] }) {
             ],
           ]}
         />
-        <div className="toolbar segmented">
-          {[
-            ["shared", "Front Desk"],
-            ["assigned", "Assigned to me"],
-            ["completed", "Completed"],
-          ].map(([k, label]) => (
-            <button
-              key={k}
-              onClick={() => setTaskTab(k)}
-              className={taskTab === k ? "selected" : ""}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-        <div className="overview-grid">
+        <TopbarActions className="toolbar">
+          <div className="segmented">
+            {[
+              ["shared", "Front Desk"],
+              ["assigned", "Assigned to me"],
+              ["completed", "Completed"],
+            ].map(([k, label]) => (
+              <button
+                key={k}
+                onClick={() => setTaskTab(k)}
+                className={taskTab === k ? "selected" : ""}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </TopbarActions>
+        <div className="overview-grid fit-grow fd-task-grid">
           <Panel
             title={
               taskTab === "shared"
@@ -1662,33 +1733,35 @@ export function DeskApp({ path }: { path: string[] }) {
                   : "Completed work"
             }
           >
-            {view.map((t) => (
-              <div className="task-row" key={t._id}>
-                <span className="task-circle" />
-                <Link href={`/tasks/${t._id}`}>
-                  <strong>{str(t.title)}</strong>
-                  <small>
-                    {formatDate(t.dueAt)} · {str(t.source)}
-                  </small>
-                </Link>
-                <Badge value={t.status} />
-                {t.sharedDesk === true && !t.claimedBy && (
-                  <button
-                    onClick={() =>
-                      confirm("Claim shared task?", str(t.title), () =>
-                        deskWrite(
-                          `/tasks/${t._id}/action`,
-                          { action: "claim", revision: t.__v },
-                          org,
-                        ),
-                      )
-                    }
-                  >
-                    Claim
-                  </button>
-                )}
-              </div>
-            ))}
+            <FitList className="fd-rows" noun="tasks" cacheKey="task-list">
+              {view.map((t) => (
+                <div className="task-row" key={t._id}>
+                  <span className="task-circle" />
+                  <Link href={`/tasks/${t._id}`}>
+                    <strong>{str(t.title)}</strong>
+                    <small>
+                      {formatDate(t.dueAt)} · {str(t.source)}
+                    </small>
+                  </Link>
+                  <Badge value={t.status} />
+                  {t.sharedDesk === true && !t.claimedBy && (
+                    <button
+                      onClick={() =>
+                        confirm("Claim shared task?", str(t.title), () =>
+                          deskWrite(
+                            `/tasks/${t._id}/action`,
+                            { action: "claim", revision: t.__v },
+                            org,
+                          ),
+                        )
+                      }
+                    >
+                      Claim
+                    </button>
+                  )}
+                </div>
+              ))}
+            </FitList>
             {!view.length && <Empty text="No tasks in this view" />}
           </Panel>
           <div>
@@ -1756,44 +1829,43 @@ export function DeskApp({ path }: { path: string[] }) {
       );
     return (
       <>
-        <div className="page-heading">
-          <div>
-            <h1>
-              {appointment
-                ? "Appointment details"
-                : task
-                  ? "Task details"
-                  : workflow
-                    ? "Process details"
-                    : section === "customers"
-                      ? "Customer record"
-                      : `${section.replace(/s$/, "")} details`}
-            </h1>
-            <p>
-              {formatDate(row.createdAt)} · Updated {formatDate(row.updatedAt)}
-            </p>
-          </div>
-          <div className="actions">
-            <Badge value={row.status} />
-            {(["customers", "documents"].includes(section) ||
-              (appointment &&
-                allowed("calendar.write") &&
-                ["upcoming", "rescheduled"].includes(str(row.status)))) && (
-              <Link className="button" href={`/${section}/${row._id}/edit`}>
-                {appointment ? "Reschedule" : `Edit ${section.replace(/s$/, "")}`}
-              </Link>
-            )}
-            {document && (
-              <button onClick={() => exportDocument(row)}>
-                <Download size={13} /> Download
-              </button>
-            )}
-            {invoice && <button onClick={() => window.print()}>Print</button>}
-          </div>
-        </div>
-        <Link className="breadcrumb" href={"/" + section}>
-          <ArrowLeft size={12} /> {title}
-        </Link>
+        <PageHeading
+          header={headerTitle}
+          title={
+            appointment
+              ? "Appointment details"
+              : task
+                ? "Task details"
+                : workflow
+                  ? "Process details"
+                  : section === "customers"
+                    ? "Customer record"
+                    : `${section[0].toUpperCase()}${section.slice(1).replace(/s$/, "")} details`
+          }
+          description={`${formatDate(row.createdAt)} · Updated ${formatDate(row.updatedAt)}`}
+          back={{ href: "/" + section, label: title }}
+          actions={
+            <>
+              <Badge value={row.status} />
+              {(["customers", "documents"].includes(section) ||
+                (appointment &&
+                  allowed("calendar.write") &&
+                  ["upcoming", "rescheduled"].includes(str(row.status)))) && (
+                <Link className="button" href={`/${section}/${row._id}/edit`}>
+                  {appointment
+                    ? "Reschedule"
+                    : `Edit ${section.replace(/s$/, "")}`}
+                </Link>
+              )}
+              {document && (
+                <button onClick={() => exportDocument(row)}>
+                  <Download size={13} /> Download
+                </button>
+              )}
+              {invoice && <button onClick={() => window.print()}>Print</button>}
+            </>
+          }
+        />
         <Panel>
           <div className="record-summary">
             <div>
@@ -2223,16 +2295,15 @@ export function DeskApp({ path }: { path: string[] }) {
     const email = section === "email";
     return (
       <>
-        <div className="toolbar">
-          <Link
-            href="/inbox"
-            className={"button " + (!email ? "selected" : "")}
-          >
-            Inbox
-          </Link>
-          <Link href="/email" className={"button " + (email ? "selected" : "")}>
-            Email
-          </Link>
+        <TopbarActions>
+          <div className="segmented">
+            <Link href="/inbox" className={!email ? "selected" : ""}>
+              Inbox
+            </Link>
+            <Link href="/email" className={email ? "selected" : ""}>
+              Email
+            </Link>
+          </div>
           {email && (
             <Link className="button" href="/email/new">
               New email
@@ -2248,8 +2319,8 @@ export function DeskApp({ path }: { path: string[] }) {
               New conversation
             </button>
           )}
-        </div>
-        <div className="inbox-grid">
+        </TopbarActions>
+        <div className="inbox-grid fit-grow">
           <Panel title={email ? "Reception mailbox" : "Conversations"}>
             <div className="search-field">
               <Search size={14} />
@@ -2259,23 +2330,31 @@ export function DeskApp({ path }: { path: string[] }) {
                 placeholder="Search messages"
               />
             </div>
-            {filtered.map((r) => (
-              <button
-                className={`thread-row ${thread?._id === r._id ? "selected" : ""}`}
-                onClick={() => (email ? setThread(r) : void openThread(r))}
-                key={r._id}
-              >
-                <span className="record-avatar">
-                  {email ? <Mail size={14} /> : <MessageSquare size={14} />}
-                </span>
-                <span>
-                  <strong>
-                    {str(r.name || r.subject) || "Reception conversation"}
-                  </strong>
-                  <small>{str(r.lastMessageText || r.body).slice(0, 65)}</small>
-                </span>
-              </button>
-            ))}
+            <FitList
+              className="fd-rows"
+              noun="conversations"
+              cacheKey={"inbox-" + section}
+            >
+              {filtered.map((r) => (
+                <button
+                  className={`thread-row ${thread?._id === r._id ? "selected" : ""}`}
+                  onClick={() => (email ? setThread(r) : void openThread(r))}
+                  key={r._id}
+                >
+                  <span className="record-avatar">
+                    {email ? <Mail size={14} /> : <MessageSquare size={14} />}
+                  </span>
+                  <span>
+                    <strong>
+                      {str(r.name || r.subject) || "Reception conversation"}
+                    </strong>
+                    <small>
+                      {str(r.lastMessageText || r.body).slice(0, 65)}
+                    </small>
+                  </span>
+                </button>
+              ))}
+            </FitList>
             {!filtered.length && (
               <Empty
                 text={email ? "No reception email" : "No shared conversations"}
@@ -2595,14 +2674,12 @@ export function DeskApp({ path }: { path: string[] }) {
             >
               <Menu size={18} />
             </button>
-            {nav.find(
-              ([, href]) => href === (section === "overview" ? "" : section),
-            )?.[0] ||
-              (["documents", "invoices", "expenses"].includes(section)
-                ? "Office"
-                : title)}
+            <span id="fd-back-slot" className="fd-back-slot" />
+            <strong className="fd-header-title">{headerTitle}</strong>
+            <span id="fd-crumb-slot" className="fd-crumb-slot" />
           </div>
           <div className="topbar-actions">
+            <div id="fd-topbar-actions" className="fd-topbar-actions" />
             <button
               className="plus-button"
               aria-label="Universal create"
@@ -2788,46 +2865,56 @@ export function DeskApp({ path }: { path: string[] }) {
             Detail()
           ) : (
             <>
-              <div className="page-heading">
-                <div>
-                  <h1>{section === "kora" ? "" : title}</h1>
-                  {section !== "kora" && <p>{descriptions[section]}</p>}
-                </div>
-                <div className="actions">
-                  {section === "workflows" && (
-                    <div className="segmented">
-                      <button
-                        className={
-                          workflowTab === "templates" ? "selected" : ""
-                        }
-                        onClick={() => setWorkflowTab("templates")}
-                      >
-                        Workflow center
-                      </button>
-                      <button
-                        className={workflowTab === "runs" ? "selected" : ""}
-                        onClick={() => setWorkflowTab("runs")}
-                      >
-                        Active workflows
-                      </button>
-                    </div>
-                  )}
-                  {[
+              <PageHeading
+                header={headerTitle}
+                title={section === "kora" ? "" : title}
+                description={section !== "kora" && descriptions[section]}
+                actions={
+                  section === "workflows" ||
+                  [
                     "customers",
                     "tasks",
                     "documents",
                     "invoices",
                     "expenses",
-                  ].includes(section) && (
-                    <Link className="button" href={`/${section}/new`}>
-                      +{" "}
-                      {section === "expenses"
-                        ? "Capture expense"
-                        : "New " + section.replace(/s$/, "")}
-                    </Link>
-                  )}
-                </div>
-              </div>
+                  ].includes(section) ? (
+                    <>
+                      {section === "workflows" && (
+                        <div className="segmented">
+                          <button
+                            className={
+                              workflowTab === "templates" ? "selected" : ""
+                            }
+                            onClick={() => setWorkflowTab("templates")}
+                          >
+                            Workflow center
+                          </button>
+                          <button
+                            className={workflowTab === "runs" ? "selected" : ""}
+                            onClick={() => setWorkflowTab("runs")}
+                          >
+                            Active workflows
+                          </button>
+                        </div>
+                      )}
+                      {[
+                        "customers",
+                        "tasks",
+                        "documents",
+                        "invoices",
+                        "expenses",
+                      ].includes(section) && (
+                        <Link className="button" href={`/${section}/new`}>
+                          +{" "}
+                          {section === "expenses"
+                            ? "Capture expense"
+                            : "New " + section.replace(/s$/, "")}
+                        </Link>
+                      )}
+                    </>
+                  ) : null
+                }
+              />
               {section === "overview" ? (
                 Overview()
               ) : section === "calendar" ? (
@@ -2948,7 +3035,6 @@ export function DeskApp({ path }: { path: string[] }) {
                         value={query}
                         onChange={(e) => {
                           setQuery(e.target.value);
-                          setPage(1);
                         }}
                       />
                     </div>
@@ -2957,7 +3043,6 @@ export function DeskApp({ path }: { path: string[] }) {
                       value={status}
                       onChange={(e) => {
                         setStatus(e.target.value);
-                        setPage(1);
                       }}
                     >
                       <option value="">All status</option>
@@ -3446,12 +3531,7 @@ export function DeskApp({ path }: { path: string[] }) {
                 {reauthError}
               </p>
             )}
-            <Field
-              label="Password"
-              name="password"
-              type="password"
-              required
-            />
+            <Field label="Password" name="password" type="password" required />
             <div className="actions">
               <button
                 type="button"
