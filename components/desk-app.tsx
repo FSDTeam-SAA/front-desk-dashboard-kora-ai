@@ -424,7 +424,12 @@ export function DeskApp({ path }: { path: string[] }) {
       // Independent requests go out together instead of one after another.
       const [context, list, selected, taskDetail, overview] = await Promise.all(
         [
-          deskGet<Context>("/context", org),
+          // Applied as soon as it arrives: a locked station refuses the other requests,
+          // and the unlock screen must still appear.
+          deskGet<Context>("/context", org).then((value) => {
+            applyContext(value);
+            return value;
+          }),
           listPath ? deskGet<unknown>(listPath, org) : Promise.resolve(null),
           detailPath ? deskGet<Row>(detailPath, org) : Promise.resolve(null),
           taskDetailPath
@@ -438,7 +443,6 @@ export function DeskApp({ path }: { path: string[] }) {
             : Promise.resolve(null),
         ] as const,
       );
-      applyContext(context);
       applyList(list, selected);
       if (taskDetailPath) setTaskDetail(taskDetail);
       if (overview) applyOverview(overview[0], overview[1].runs);
